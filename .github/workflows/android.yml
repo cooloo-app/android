@@ -48,12 +48,13 @@ jobs:
 
       - name: Decode Release Keystore (if configured)
         id: signing
-        if: ${{ secrets.COOLOO_KEYSTORE_BASE64 != '' }}
         env:
           COOLOO_KEYSTORE_BASE64: ${{ secrets.COOLOO_KEYSTORE_BASE64 }}
         run: |
-          printf '%s' "$COOLOO_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/cooloo-release.jks"
-          echo "keystore_file=$RUNNER_TEMP/cooloo-release.jks" >> "$GITHUB_OUTPUT"
+          if [ -n "$COOLOO_KEYSTORE_BASE64" ]; then
+            printf '%s' "$COOLOO_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/cooloo-release.jks"
+            echo "keystore_file=$RUNNER_TEMP/cooloo-release.jks" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Resolve version metadata
         id: version
