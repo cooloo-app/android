@@ -180,16 +180,20 @@ private fun CoolooAppRoot(
                 }
 
                 composable("settings") {
+                    val updateState by viewModel.updateState.collectAsState()
                     SettingsScreen(
                         connectionState = connectionState,
                         ownPublicId = ownId,
                         settings = settings,
                         pinnedServers = viewModel.pinnedServers(),
+                        updateState = updateState,
                         onBack = { navController.popBackStack() },
                         onUpdateServer = { h, p -> viewModel.updateServer(h, p) },
                         onUnpinServer = { ep -> viewModel.unpinServer(ep) },
                         onToggleKeepAlive = { enabled -> viewModel.setKeepAliveEnabled(enabled) },
                         onChangeTheme = { mode -> viewModel.setThemeMode(mode) },
+                        onCheckUpdates = { viewModel.checkForUpdates() },
+                        onDownloadUpdate = { rel -> viewModel.downloadUpdate(rel) },
                         onCopied = { viewModel.showToast(it) }
                     )
                 }

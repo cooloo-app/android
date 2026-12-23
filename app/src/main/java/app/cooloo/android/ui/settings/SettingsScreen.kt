@@ -1,8 +1,11 @@
 package app.cooloo.android.ui.settings
 
 import android.Manifest
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -21,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -28,6 +32,7 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -36,6 +41,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -48,10 +54,15 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import app.cooloo.android.BuildConfig
+import app.cooloo.android.UpdateUiState
 import app.cooloo.android.data.repo.AppSettings
 import app.cooloo.android.data.repo.ConnectionState
 import app.cooloo.android.data.repo.ThemeMode
 import app.cooloo.android.ui.onboarding.QrCodeImage
+import app.cooloo.android.updater.AppUpdater
+import app.cooloo.android.updater.ReleaseInfo
+import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -60,11 +71,14 @@ fun SettingsScreen(
     ownPublicId: String,
     settings: AppSettings,
     pinnedServers: Map<String, String>,
+    updateState: UpdateUiState,
     onBack: () -> Unit,
     onUpdateServer: (String, String) -> Unit,
     onUnpinServer: (String) -> Unit,
     onToggleKeepAlive: (Boolean) -> Unit,
     onChangeTheme: (ThemeMode) -> Unit,
+    onCheckUpdates: () -> Unit,
+    onDownloadUpdate: (ReleaseInfo) -> Unit,
     onCopied: (String) -> Unit
 ) {
     val context = LocalContext.current
@@ -78,6 +92,37 @@ fun SettingsScreen(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) onToggleKeepAlive(true)
+    }
+
+    var pendingApkInstall by remember { mutableStateOf<File?>(null) }
+    val installPermLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val file = pendingApkInstall
+        if (file != null && context.packageManager.canRequestPackageInstalls()) {
+            pendingApkInstall = null
+            context.startActivity(AppUpdater.buildInstallIntent(context, file))
+        }
+    }
+
+    fun launchApkInstall(file: File) {
+        if (!context.packageManager.canRequestPackageInstalls()) {
+            pendingApkInstall = file
+            onCopied("请先允许“安装未知应用”权限")
+            val permIntent = Intent(
+                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                Uri.parse("package:${context.packageName}")
+            )
+            installPermLauncher.launch(permIntent)
+        } else {
+            context.startActivity(AppUpdater.buildInstallIntent(context, file))
+        }
+    }
+
+    LaunchedEffect(updateState) {
+        if (updateState is UpdateUiState.ReadyToInstall) {
+            launchApkInstall(updateState.apkFile)
+        }
     }
 
     Scaffold(
@@ -255,6 +300,104 @@ fun SettingsScreen(
                                 }
                             }
                         }
+                    }
+                }
+            }
+
+            Card(
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.SystemUpdate,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            "应用更新 (v${BuildConfig.VERSION_NAME})",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                    }
+                    when (updateState) {
+                        is UpdateUiState.Idle -> {
+                            Text(
+                                "从 GitHub Releases 检查已签名新版本并应用内升级。",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        is UpdateUiState.Checking -> {
+                            Text("正在检查最新版本…", style = MaterialTheme.typography.bodyMedium)
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        }
+                        is UpdateUiState.UpToDate -> {
+                            Text(
+                                "当前已是最新版本 (${updateState.latestTag})",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        is UpdateUiState.Available -> {
+                            Text(
+                                "发现新版本 ${updateState.release.tagName}",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            if (updateState.release.notes.isNotBlank()) {
+                                Text(
+                                    updateState.release.notes.take(400),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Button(
+                                onClick = { onDownloadUpdate(updateState.release) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("下载并安装 (${updateState.release.apkName})")
+                            }
+                        }
+                        is UpdateUiState.Downloading -> {
+                            val pct = (updateState.progress * 100).toInt()
+                            Text("正在下载并校验 SHA-256… $pct%", style = MaterialTheme.typography.bodyMedium)
+                            LinearProgressIndicator(
+                                progress = { updateState.progress },
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                        is UpdateUiState.ReadyToInstall -> {
+                            Text(
+                                "已校验 ${updateState.release.tagName}，正在拉起系统安装器。",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            Button(
+                                onClick = { launchApkInstall(updateState.apkFile) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text("立即安装")
+                            }
+                        }
+                        is UpdateUiState.Error -> {
+                            Text(
+                                updateState.message,
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onCheckUpdates,
+                        enabled = updateState !is UpdateUiState.Checking &&
+                            updateState !is UpdateUiState.Downloading,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("检查更新")
                     }
                 }
             }

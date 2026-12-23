@@ -30,6 +30,8 @@ Native Android client for [cooloo](https://github.com/cooloo-app) (Protocol 3), 
    ./gradlew lintDebug assembleDebug assembleRelease --stacktrace
    ```
 
-## Release Signing
+## Release Signing & Updates
 
 Release builds look for signing credentials via environment variables (`COOLOO_KEYSTORE_FILE`, `COOLOO_KEYSTORE_PASSWORD`, `COOLOO_KEY_ALIAS`, `COOLOO_KEY_PASSWORD`) or a gitignored `keystore.properties` file in the repository root. Never commit keystores or passwords.
+
+Pushing a `v*` tag (e.g. `v0.1.0`) triggers GitHub Actions to sign `cooloo-android-vX.Y.Z.apk`, generate `SHA256SUMS`, and publish a GitHub Release. Installed signed builds can update directly inside **Settings → 应用更新**.

@@ -3,9 +3,13 @@ name: Android CI
 on:
   push:
     branches: [ main ]
+    tags: [ 'v*' ]
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build-and-test:
@@ -42,15 +46,52 @@ jobs:
       - name: Run Android Lint
         run: ./gradlew lintDebug --stacktrace
 
+      - name: Decode Release Keystore (if configured)
+        id: signing
+        if: ${{ secrets.COOLOO_KEYSTORE_BASE64 != '' }}
+        env:
+          COOLOO_KEYSTORE_BASE64: ${{ secrets.COOLOO_KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "$COOLOO_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/cooloo-release.jks"
+          echo "keystore_file=$RUNNER_TEMP/cooloo-release.jks" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve version metadata
+        id: version
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+            TAG="$GITHUB_REF_NAME"
+          else
+            VER="0.1.0-${GITHUB_SHA::7}"
+            TAG="${GITHUB_SHA::7}"
+          fi
+          echo "version_name=$VER" >> "$GITHUB_OUTPUT"
+          echo "version_code=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "artifact_tag=$TAG" >> "$GITHUB_OUTPUT"
+
       - name: Build Debug & Release APKs
+        env:
+          COOLOO_VERSION_NAME: ${{ steps.version.outputs.version_name }}
+          COOLOO_VERSION_CODE: ${{ steps.version.outputs.version_code }}
+          COOLOO_KEYSTORE_FILE: ${{ steps.signing.outputs.keystore_file }}
+          COOLOO_KEYSTORE_PASSWORD: ${{ secrets.COOLOO_KEYSTORE_PASSWORD }}
+          COOLOO_KEY_ALIAS: ${{ secrets.COOLOO_KEY_ALIAS }}
+          COOLOO_KEY_PASSWORD: ${{ secrets.COOLOO_KEY_PASSWORD }}
         run: ./gradlew assembleDebug assembleRelease --stacktrace
 
-      - name: Generate SHA256SUMS
+      - name: Clean temporary Keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/cooloo-release.jks"
+
+      - name: Package artifacts & SHA256SUMS
         run: |
+          TAG="${{ steps.version.outputs.artifact_tag }}"
           mkdir -p dist
-          cp app/build/outputs/apk/debug/app-debug.apk dist/cooloo-android-debug.apk
-          if [ -f app/build/outputs/apk/release/app-release-unsigned.apk ]; then
-            cp app/build/outputs/apk/release/app-release-unsigned.apk dist/cooloo-android-release-unsigned.apk
+          cp app/build/outputs/apk/debug/app-debug.apk "dist/cooloo-android-${TAG}-debug.apk"
+          if [ -f app/build/outputs/apk/release/app-release.apk ]; then
+            cp app/build/outputs/apk/release/app-release.apk "dist/cooloo-android-${TAG}.apk"
+          elif [ -f app/build/outputs/apk/release/app-release-unsigned.apk ]; then
+            cp app/build/outputs/apk/release/app-release-unsigned.apk "dist/cooloo-android-${TAG}-unsigned.apk"
           fi
           (cd dist && sha256sum *.apk > SHA256SUMS)
           cat dist/SHA256SUMS
@@ -60,3 +101,20 @@ jobs:
         with:
           name: cooloo-android-apks
           path: dist/
+
+      - name: Publish GitHub Release on tag
+        if: startsWith(github.ref, 'refs/tags/v') && success()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.version.outputs.artifact_tag }}"
+          RELEASE_APK="dist/cooloo-android-${TAG}.apk"
+          if [ ! -f "$RELEASE_APK" ]; then
+            echo "Signed release APK missing; refusing to publish unsigned release" >&2
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" \
+            "$RELEASE_APK" \
+            dist/SHA256SUMS \
+            --title "cooloo Android $GITHUB_REF_NAME" \
+            --generate-notes

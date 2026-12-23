@@ -8,10 +8,24 @@ import app.cooloo.android.data.repo.JoinApplicant
 import app.cooloo.android.data.repo.ThemeMode
 import app.cooloo.android.protocol.ThreadConvention
 import app.cooloo.android.service.CoolooForegroundService
+import app.cooloo.android.updater.AppUpdater
+import app.cooloo.android.updater.ReleaseInfo
+import app.cooloo.android.updater.UpdateCheckResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.io.File
+
+sealed interface UpdateUiState {
+    data object Idle : UpdateUiState
+    data object Checking : UpdateUiState
+    data class UpToDate(val latestTag: String) : UpdateUiState
+    data class Available(val release: ReleaseInfo) : UpdateUiState
+    data class Downloading(val release: ReleaseInfo, val progress: Float) : UpdateUiState
+    data class ReadyToInstall(val release: ReleaseInfo, val apkFile: File) : UpdateUiState
+    data class Error(val message: String) : UpdateUiState
+}
 
 class CoolooViewModel(application: Application) : AndroidViewModel(application) {
     private val app = application as CoolooApplication
@@ -29,6 +43,44 @@ class CoolooViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _isRegistering = MutableStateFlow(false)
     val isRegistering: StateFlow<Boolean> = _isRegistering.asStateFlow()
+
+    private val _updateState = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
+    val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
+
+    fun checkForUpdates() {
+        if (_updateState.value is UpdateUiState.Checking ||
+            _updateState.value is UpdateUiState.Downloading
+        ) return
+        viewModelScope.launch {
+            _updateState.value = UpdateUiState.Checking
+            runCatching { AppUpdater.checkLatestRelease(BuildConfig.VERSION_NAME) }
+                .onSuccess { res ->
+                    _updateState.value = when (res) {
+                        is UpdateCheckResult.UpToDate -> UpdateUiState.UpToDate(res.latestTag)
+                        is UpdateCheckResult.UpdateAvailable -> UpdateUiState.Available(res.release)
+                    }
+                }
+                .onFailure { err ->
+                    _updateState.value = UpdateUiState.Error(err.message ?: "检查更新失败")
+                }
+        }
+    }
+
+    fun downloadUpdate(release: ReleaseInfo) {
+        if (_updateState.value is UpdateUiState.Downloading) return
+        viewModelScope.launch {
+            _updateState.value = UpdateUiState.Downloading(release, 0f)
+            runCatching {
+                AppUpdater.downloadAndVerifyApk(release, app.cacheDir) { p ->
+                    _updateState.value = UpdateUiState.Downloading(release, p)
+                }
+            }.onSuccess { file ->
+                _updateState.value = UpdateUiState.ReadyToInstall(release, file)
+            }.onFailure { err ->
+                _updateState.value = UpdateUiState.Error(err.message ?: "下载失败")
+            }
+        }
+    }
 
     fun clearToast() {
         _toastMessage.value = null
