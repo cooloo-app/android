@@ -44,6 +44,7 @@ class NoiseSocket private constructor(
             val socket = Socket()
             try {
                 socket.tcpNoDelay = true
+                socket.keepAlive = true
                 socket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
                 socket.soTimeout = HANDSHAKE_TIMEOUT_MS
 
@@ -83,7 +84,6 @@ class NoiseSocket private constructor(
                     out.flush()
 
                     val session = hs.splitAndClose()
-                    socket.soTimeout = 0
                     NoiseSocket(socket, inp, out, session, serverFp)
                 } catch (t: Throwable) {
                     hs.close()

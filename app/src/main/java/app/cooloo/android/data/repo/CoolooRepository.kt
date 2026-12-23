@@ -3,8 +3,6 @@ package app.cooloo.android.data.repo
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
-import android.net.NetworkCapabilities
-import android.net.NetworkRequest
 import app.cooloo.android.crypto.IdentityStore
 import app.cooloo.android.crypto.KnownServersStore
 import app.cooloo.android.data.db.CoolooDatabase
@@ -44,6 +42,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import java.io.IOException
 
 sealed interface ConnectionState {
     data object Disconnected : ConnectionState
@@ -122,6 +121,12 @@ class CoolooRepository(
     private var identityPollJob: Job? = null
     private var tofuDeferred: CompletableDeferred<Boolean>? = null
     private var networkCallbackRegistered = false
+    private var activeNetwork: Network? = null
+    private var foregroundCheckJob: Job? = null
+    @Volatile
+    private var hasStarted = false
+    @Volatile
+    private var lastConnectedAtMs = 0L
 
     val roomsFlow: Flow<List<RoomEntity>> = _sessionKey.flatMapLatest { key ->
         if (key == null) flowOf(emptyList())
@@ -198,6 +203,7 @@ class CoolooRepository(
         if (m.senderId == myId) m.toId else m.senderId
 
     fun start() {
+        hasStarted = true
         registerNetworkCallback()
         scope.launch {
             identityStore.ensureIdentity()
@@ -209,19 +215,61 @@ class CoolooRepository(
         if (networkCallbackRegistered) return
         val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             ?: return
-        val request = NetworkRequest.Builder()
-            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-            .build()
         runCatching {
-            cm.registerNetworkCallback(request, object : ConnectivityManager.NetworkCallback() {
+            cm.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    val state = _connectionState.value
-                    if (state is ConnectionState.Disconnected || state is ConnectionState.Error) {
-                        scope.launch { connectNow() }
+                    val prev = activeNetwork
+                    activeNetwork = network
+                    val st = _connectionState.value
+                    if (st is ConnectionState.TofuPrompt || st is ConnectionState.TofuMismatch) return
+                    if (prev != null && prev != network) {
+                        scope.launch { connectNow(forceReconnect = true) }
+                    } else if (
+                        st is ConnectionState.Disconnected ||
+                        st is ConnectionState.Error ||
+                        (st is ConnectionState.Connecting && !connectMutex.isLocked)
+                    ) {
+                        scope.launch { connectNow(forceReconnect = true) }
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    if (activeNetwork == network) {
+                        activeNetwork = null
                     }
                 }
             })
             networkCallbackRegistered = true
+        }
+    }
+
+    /** Checks connection liveness when the app returns to foreground, reconnecting if stale. */
+    fun onAppForeground() {
+        if (!hasStarted) return
+        foregroundCheckJob?.cancel()
+        foregroundCheckJob = scope.launch {
+            val st = _connectionState.value
+            if (st is ConnectionState.TofuPrompt || st is ConnectionState.TofuMismatch) return@launch
+            if (st is ConnectionState.Connecting && connectMutex.isLocked) return@launch
+            if (st is ConnectionState.Connected) {
+                if (System.currentTimeMillis() - lastConnectedAtMs < 3_000L) return@launch
+                val conn = ctrlConn
+                if (conn == null) {
+                    connectNow(forceReconnect = true)
+                    return@launch
+                }
+                try {
+                    conn.probe(5_000)
+                    _sessionKey.value?.let { key -> syncAllRoomsInternal(conn, key) }
+                    activeRoomId?.let { startFollowLoop(it) }
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (_: Throwable) {
+                    connectNow(forceReconnect = true)
+                }
+            } else {
+                connectNow(forceReconnect = true)
+            }
         }
     }
 
@@ -239,14 +287,22 @@ class CoolooRepository(
         scope.launch { connectNow(forceReconnect = true) }
     }
 
-    suspend fun connectNow(forceReconnect: Boolean = false) = connectMutex.withLock {
+    suspend fun connectNow(forceReconnect: Boolean = false) {
+        reconnectJob?.cancel()
+        reconnectJob = null
+        connectInternal(forceReconnect = forceReconnect, fromReconnectLoop = false)
+    }
+
+    private suspend fun connectInternal(
+        forceReconnect: Boolean,
+        fromReconnectLoop: Boolean
+    ) = connectMutex.withLock {
         if (forceReconnect) {
             closeConnectionsLocked()
         } else if (ctrlConn != null && _connectionState.value is ConnectionState.Connected) {
             return@withLock
         }
 
-        reconnectJob?.cancel()
         identityPollJob?.cancel()
 
         val settings = preferences.settings.value
@@ -258,8 +314,8 @@ class CoolooRepository(
             val priv = identityStore.privateKey()
             val conn = openAuthenticatedConnection(host, port, priv)
             ctrlConn = conn
-            conn.startKeepalive {
-                scope.launch { scheduleReconnect() }
+            conn.startKeepalive { err ->
+                scope.launch { handleConnectionLost(conn, err) }
             }
 
             val who = conn.whoami()
@@ -284,10 +340,16 @@ class CoolooRepository(
         } catch (t: TofuRejectedException) {
             _connectionState.value = ConnectionState.Error(t.message ?: "未信任服务器指纹")
         } catch (ce: CancellationException) {
+            if (_connectionState.value is ConnectionState.Connecting && ctrlConn == null) {
+                _connectionState.value = ConnectionState.Disconnected
+            }
             throw ce
         } catch (t: Throwable) {
+            closeConnectionsLocked()
             _connectionState.value = ConnectionState.Error(t.message ?: "连接失败")
-            scheduleReconnect()
+            if (!fromReconnectLoop) {
+                scheduleReconnect()
+            }
         }
     }
 
@@ -347,6 +409,7 @@ class CoolooRepository(
         preferences.setCachedNick(effectiveNick)
         val key = SessionScopeKey(conn.serverFingerprint, idInfo.effectiveId)
         _sessionKey.value = key
+        lastConnectedAtMs = System.currentTimeMillis()
         _connectionState.value = ConnectionState.Connected(
             host = host,
             port = port,
@@ -370,10 +433,33 @@ class CoolooRepository(
     }
 
     suspend fun refreshRooms(): Result<Unit> {
-        val conn = ctrlConn ?: return Result.failure(IllegalStateException("尚未连接服务器"))
-        val key = _sessionKey.value ?: return Result.failure(IllegalStateException("未登录"))
-        return runCatching {
+        val conn = ctrlConn
+        val key = _sessionKey.value
+        if (conn == null || key == null || _connectionState.value !is ConnectionState.Connected) {
+            connectNow(forceReconnect = true)
+            return when (val st = _connectionState.value) {
+                is ConnectionState.Connected -> Result.success(Unit)
+                is ConnectionState.Error -> Result.failure(IllegalStateException(st.message))
+                is ConnectionState.TofuPrompt -> Result.failure(IllegalStateException("请先确认服务器指纹"))
+                is ConnectionState.TofuMismatch -> Result.failure(IllegalStateException("服务器指纹不匹配"))
+                is ConnectionState.Unregistered -> Result.failure(IllegalStateException("未登录"))
+                else -> Result.failure(IllegalStateException("尚未连接服务器"))
+            }
+        }
+        return try {
             syncAllRoomsInternal(conn, key)
+            Result.success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: IOException) {
+            connectNow(forceReconnect = true)
+            if (_connectionState.value is ConnectionState.Connected) {
+                Result.success(Unit)
+            } else {
+                Result.failure(t)
+            }
+        } catch (t: Throwable) {
+            Result.failure(t)
         }
     }
 
@@ -776,6 +862,9 @@ class CoolooRepository(
             Result.success(Unit)
         } catch (t: Throwable) {
             db.pendingSendDao().upsert(pending.copy(status = "FAILED", errorMsg = t.message))
+            if (t is IOException) {
+                scope.launch { handleConnectionLost(conn, t) }
+            }
             Result.failure(t)
         }
     }
@@ -803,6 +892,9 @@ class CoolooRepository(
             Result.success(Unit)
         } catch (t: Throwable) {
             db.pendingSendDao().upsert(pending.copy(status = "FAILED", errorMsg = t.message))
+            if (t is IOException) {
+                scope.launch { handleConnectionLost(conn, t) }
+            }
             Result.failure(t)
         }
     }
@@ -826,6 +918,10 @@ class CoolooRepository(
             )
             db.roomDao().upsert(entity)
             entity
+        }.onFailure { t ->
+            if (t is IOException) {
+                scope.launch { handleConnectionLost(conn, t) }
+            }
         }
     }
 
@@ -836,6 +932,10 @@ class CoolooRepository(
             val uuid = ThreadConvention.newMessageUuid()
             conn.send(cleanId, uuid, "@$cleanId join-request")
             Unit
+        }.onFailure { t ->
+            if (t is IOException) {
+                scope.launch { handleConnectionLost(conn, t) }
+            }
         }
     }
 
@@ -845,6 +945,10 @@ class CoolooRepository(
             val uuid = ThreadConvention.newMessageUuid()
             conn.send(roomId, uuid, "@$roomId join-approve $applicantId")
             Unit
+        }.onFailure { t ->
+            if (t is IOException) {
+                scope.launch { handleConnectionLost(conn, t) }
+            }
         }
     }
 
@@ -856,6 +960,10 @@ class CoolooRepository(
             val existing = db.roomDao().getRoom(key.serverFp, key.effectiveId, roomId)
             if (existing != null) {
                 db.roomDao().upsert(existing.copy(isPrivate = isPrivate))
+            }
+        }.onFailure { t ->
+            if (t is IOException) {
+                scope.launch { handleConnectionLost(conn, t) }
             }
         }
     }
@@ -884,13 +992,27 @@ class CoolooRepository(
         return pending.map { (id, ts) -> JoinApplicant(id, ts) }.sortedByDescending { it.requestedAt }
     }
 
+    private suspend fun handleConnectionLost(failedConn: CoolooConnection, cause: Throwable? = null) {
+        var shouldReconnect = false
+        connectMutex.withLock {
+            if (ctrlConn === failedConn) {
+                closeConnectionsLocked()
+                _connectionState.value = ConnectionState.Error(cause?.message ?: "连接已断开")
+                shouldReconnect = true
+            }
+        }
+        if (shouldReconnect) {
+            scheduleReconnect()
+        }
+    }
+
     private fun scheduleReconnect() {
         if (reconnectJob?.isActive == true) return
         reconnectJob = scope.launch {
             var backoff = 2_000L
             while (isActive) {
                 delay(backoff)
-                connectNow(forceReconnect = true)
+                connectInternal(forceReconnect = true, fromReconnectLoop = true)
                 if (_connectionState.value is ConnectionState.Connected ||
                     _connectionState.value is ConnectionState.TofuPrompt ||
                     _connectionState.value is ConnectionState.TofuMismatch ||

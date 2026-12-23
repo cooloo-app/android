@@ -4,6 +4,7 @@ import app.cooloo.android.crypto.IdentityStore
 import app.cooloo.android.crypto.KnownServersStore
 import app.cooloo.android.crypto.PlainFileCipher
 import app.cooloo.android.protocol.CoolooConnection
+import app.cooloo.android.protocol.NoiseSocket
 import app.cooloo.android.protocol.ReadStateCodec
 import app.cooloo.android.protocol.ThreadConvention
 import app.cooloo.android.protocol.TofuFingerprintChangedException
@@ -15,11 +16,14 @@ import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
+import java.io.IOException
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.nio.file.Files
 
 class CoolooIntegrationTest {
@@ -202,6 +206,98 @@ class CoolooIntegrationTest {
             aliceConn.close()
         } finally {
             proc.destroyForcibly()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `probe succeeds against live coolood and fails after server stops`() = runBlocking {
+        val coolood = findServerBinary("coolood")
+        assumeTrue("Skipping live integration test: server/coolood not available", coolood != null)
+
+        val tempDir = Files.createTempDirectory("cooloo-android-probe-").toFile()
+        val serverHome = File(tempDir, "server").apply { mkdirs() }
+        val port = freePort()
+
+        val proc = ProcessBuilder(coolood!!.absolutePath, "-b", "127.0.0.1", "-p", port.toString())
+            .apply {
+                environment()["COOLOO_HOME"] = serverHome.absolutePath
+                redirectErrorStream(true)
+            }
+            .start()
+
+        var conn: CoolooConnection? = null
+        try {
+            waitForPort("127.0.0.1", port)
+            val idStore = IdentityStore(File(tempDir, "probe.key"), PlainFileCipher())
+            val known = KnownServersStore(File(tempDir, "probe_known"))
+            idStore.ensureIdentity()
+
+            conn = CoolooConnection.connect(
+                host = "127.0.0.1",
+                port = port,
+                privateKey = idStore.privateKey(),
+                knownServers = known,
+                onUnknownFingerprint = { _, _, _ -> true }
+            )
+            conn.probe(timeoutMs = 2_000)
+
+            proc.destroyForcibly()
+            proc.waitFor()
+
+            try {
+                conn.probe(timeoutMs = 500)
+                fail("Expected probe to fail after server stopped")
+            } catch (_: IOException) {
+                // Expected
+            }
+        } finally {
+            runCatching { conn?.close() }
+            proc.destroyForcibly()
+            tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `NoiseSocket connect times out when server stays silent`() = runBlocking {
+        val tempDir = Files.createTempDirectory("cooloo-android-timeout-").toFile()
+        val server = ServerSocket(0)
+        val port = server.localPort
+        val accepted = mutableListOf<Socket>()
+        val acceptThread = Thread {
+            try {
+                val client = server.accept()
+                accepted.add(client)
+                // Read msg1 and stay silent without sending msg2
+                client.getInputStream().read(ByteArray(256))
+            } catch (_: Throwable) {
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            val idStore = IdentityStore(File(tempDir, "silent.key"), PlainFileCipher())
+            val known = KnownServersStore(File(tempDir, "silent_known"))
+            idStore.ensureIdentity()
+
+            val start = System.currentTimeMillis()
+            try {
+                NoiseSocket.connect(
+                    host = "127.0.0.1",
+                    port = port,
+                    privateKey = idStore.privateKey(),
+                    knownServers = known,
+                    onUnknownFingerprint = { _, _, _ -> true }
+                ).close()
+                fail("Expected SocketTimeoutException on silent server")
+            } catch (e: SocketTimeoutException) {
+                val elapsed = System.currentTimeMillis() - start
+                assertTrue("Expected timeout within 15s, took ${elapsed}ms", elapsed < 15_000L)
+                assertNotNull(e.message)
+            }
+        } finally {
+            accepted.forEach { runCatching { it.close() } }
+            runCatching { server.close() }
+            acceptThread.interrupt()
             tempDir.deleteRecursively()
         }
     }

@@ -37,6 +37,8 @@ class CoolooConnection private constructor(
         const val DEFAULT_HOST = "123.206.215.121"
         const val DEFAULT_PORT = 4222
         const val KEEPALIVE_INTERVAL_MS = 30_000L
+        const val COMMAND_READ_TIMEOUT_MS = 15_000
+        const val FOLLOW_READ_TIMEOUT_MS = 60_000
 
         suspend fun connect(
             host: String,
@@ -58,6 +60,7 @@ class CoolooConnection private constructor(
                 socket.writeLine("IDENTITY")
                 val idLine = socket.readLine()
                 val idInfo = parseIdentityLine(idLine)
+                socket.setReadTimeout(COMMAND_READ_TIMEOUT_MS)
 
                 return CoolooConnection(socket, initialNick, idInfo)
             } catch (t: Throwable) {
@@ -109,7 +112,9 @@ class CoolooConnection private constructor(
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
-                    onError(t)
+                    if (!closed) {
+                        onError(t)
+                    }
                     break
                 }
             }
@@ -129,6 +134,20 @@ class CoolooConnection private constructor(
             socket.writeLine("PING")
             val line = socket.readLine()
             if (line != "PONG") throw parseErrorOrIO(line)
+        }
+    }
+
+    /** Probes connection liveness with a bounded read timeout, restoring command timeout afterwards. */
+    suspend fun probe(timeoutMs: Int = 5_000) {
+        cmdMutex.withLock {
+            socket.setReadTimeout(timeoutMs)
+            try {
+                socket.writeLine("PING")
+                val line = socket.readLine()
+                if (line != "PONG") throw parseErrorOrIO(line)
+            } finally {
+                runCatching { socket.setReadTimeout(COMMAND_READ_TIMEOUT_MS) }
+            }
         }
     }
 
@@ -293,6 +312,7 @@ class CoolooConnection private constructor(
         val cmd = if (offset != null) "FOLLOW $idOrAlias $offset" else "FOLLOW $idOrAlias"
         cmdMutex.withLock {
             try {
+                socket.setReadTimeout(FOLLOW_READ_TIMEOUT_MS)
                 socket.writeLine(cmd)
                 while (currentCoroutineContext().isActive) {
                     val line = nextNonPongLine()
