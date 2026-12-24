@@ -36,7 +36,7 @@ object ReadStateCodec {
         }
     }
 
-    fun remotePath(generation: String): String = "self/read/$generation/read-state.json"
+    fun remotePath(generation: String): String = "read/$generation/read-state.json"
 
     fun mergeOffsets(local: Long, remote: Long?): Long =
         if (remote == null) local else maxOf(local, remote)

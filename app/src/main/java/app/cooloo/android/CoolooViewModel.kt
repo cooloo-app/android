@@ -116,6 +116,10 @@ class CoolooViewModel(application: Application) : AndroidViewModel(application) 
         repo.onAppForeground()
     }
 
+    fun onAppBackground() {
+        repo.onAppBackground()
+    }
+
     fun register(nickname: String) {
         val clean = nickname.trim()
         if (clean.isEmpty()) {

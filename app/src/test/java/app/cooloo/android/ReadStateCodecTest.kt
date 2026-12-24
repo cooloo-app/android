@@ -37,4 +37,9 @@ class ReadStateCodecTest {
         assertEquals(800L, ReadStateCodec.mergeOffsets(500L, 800L))
         assertEquals(500L, ReadStateCodec.mergeOffsets(500L, null))
     }
+
+    @Test
+    fun `remote path matches desktop self scope convention`() {
+        assertEquals("read/$gen/read-state.json", ReadStateCodec.remotePath(gen))
+    }
 }

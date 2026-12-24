@@ -7,7 +7,7 @@ Native Android client for [cooloo](https://github.com/cooloo-app) (Protocol 3), 
 - **Noise_XX Encryption & TOFU**: Uses `Noise_XX_25519_ChaChaPoly_BLAKE2b` (`cooloo-v2` prologue) with pre-`msg3` server fingerprint verification (`known_servers`) and hard blocking on fingerprint mismatch.
 - **Mirror Device Support (`MIRROR`)**: Primary recommended mobile flow — generates an isolated X25519 key in Android Keystore, displays the 64-char public ID + QR code + `cooloo mirror 001 <id> android` command, and automatically activates the main effective identity once bound on desktop.
 - **Independent Registration (`HELLO`)**: Register a standalone nick directly on the phone.
-- **Messaging & Threads**: Incremental `READ` + live `FOLLOW` per active room, `SENT` DM recovery, idempotent UUIDv4 `SEND` up to 64 KiB, `@thread/1 msg:<uuid>` flat thread grouping with 9-reply soft cap, and shared read-state sync (`self/read/<generation>/read-state.json`).
+- **Messaging & Threads**: Incremental `READ` + live `FOLLOW` per active room, `SENT` DM recovery, idempotent UUIDv4 `SEND` up to 64 KiB, `@thread/1 msg:<uuid>` flat thread grouping with 9-reply soft cap, and shared read-state sync (`FGET/FPUT self read/<generation>/read-state.json`).
 - **Private Rooms**: Create rooms, switch `public`/`private` (`ROOMMODE`), send `join-request`, and approve pending applicants (`join-approve`).
 - **Notifications**: Foreground live updates + `WorkManager` periodic sync + optional ForegroundService keep-alive mode.
 

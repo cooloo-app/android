@@ -182,6 +182,21 @@ class CoolooIntegrationTest {
             assertTrue(phoneConn.identity.isMirror)
             assertTrue(phoneConn.rooms().any { it.id == room.id })
 
+            // Shared read-state must be visible and writable across primary and mirror using identical path
+            val mirrorListed = phoneConn.flistSelf()
+            assertTrue(mirrorListed.any { it.path == readPath && !it.deleted })
+            val mirrorFetched = phoneConn.fgetSelf(readPath)
+            assertNotNull(mirrorFetched)
+            val mirrorDecoded = ReadStateCodec.decode(String(mirrorFetched!!.second))
+            assertEquals(ack1.endOffset, mirrorDecoded!!.readOffset)
+
+            val updatedReadPayload = ReadStateCodec.encode(ack1.endOffset + 100L, streamInfo.generation).toByteArray()
+            val mirrorPut = phoneConn.fputSelf(readPath, mirrorFetched.first, updatedReadPayload)
+            assertTrue(mirrorPut.revision > mirrorFetched.first)
+            val primaryFetched = aliceConn.fgetSelf(readPath)
+            assertNotNull(primaryFetched)
+            assertEquals(ack1.endOffset + 100L, ReadStateCodec.decode(String(primaryFetched!!.second))!!.readOffset)
+
             // 6. Private room mode + join-request / join-approve
             val bobStore = IdentityStore(File(tempDir, "bob.key"), PlainFileCipher())
             val bobId = bobStore.ensureIdentity()

@@ -38,7 +38,7 @@ interface RoomDao {
     suspend fun setMuted(serverFp: String, effectiveId: String, roomId: String, muted: Boolean)
 
     @Query(
-        "UPDATE rooms SET readWatermark = :watermark, unreadCount = :unreadCount, readStateRevision = :rev " +
+        "UPDATE rooms SET readWatermark = MAX(readWatermark, :watermark), unreadCount = :unreadCount, readStateRevision = :rev " +
             "WHERE serverFp = :serverFp AND effectiveId = :effectiveId AND roomId = :roomId"
     )
     suspend fun updateReadState(

@@ -57,6 +57,11 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         viewModel.onAppForeground()
     }
+
+    override fun onStop() {
+        viewModel.onAppBackground()
+        super.onStop()
+    }
 }
 
 @Composable

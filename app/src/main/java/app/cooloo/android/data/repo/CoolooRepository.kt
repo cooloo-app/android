@@ -97,6 +97,8 @@ class CoolooRepository(
     private val appContext = context.applicationContext
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val connectMutex = Mutex()
+    private val readStateMutex = Mutex()
+    private val syncMutex = Mutex()
 
     private val _connectionState = MutableStateFlow<ConnectionState>(ConnectionState.Disconnected)
     val connectionState: StateFlow<ConnectionState> = _connectionState.asStateFlow()
@@ -123,6 +125,9 @@ class CoolooRepository(
     private var networkCallbackRegistered = false
     private var activeNetwork: Network? = null
     private var foregroundCheckJob: Job? = null
+    private var foregroundPollJob: Job? = null
+    @Volatile
+    private var isInForeground = false
     @Volatile
     private var hasStarted = false
     @Volatile
@@ -245,7 +250,9 @@ class CoolooRepository(
 
     /** Checks connection liveness when the app returns to foreground, reconnecting if stale. */
     fun onAppForeground() {
+        isInForeground = true
         if (!hasStarted) return
+        startForegroundPolling()
         foregroundCheckJob?.cancel()
         foregroundCheckJob = scope.launch {
             val st = _connectionState.value
@@ -269,6 +276,29 @@ class CoolooRepository(
                 }
             } else {
                 connectNow(forceReconnect = true)
+            }
+        }
+    }
+
+    /** Stops foreground-only polling when the UI leaves the foreground. */
+    fun onAppBackground() {
+        isInForeground = false
+        foregroundPollJob?.cancel()
+        foregroundPollJob = null
+    }
+
+    private fun startForegroundPolling() {
+        if (foregroundPollJob?.isActive == true) return
+        foregroundPollJob = scope.launch {
+            while (isActive && isInForeground) {
+                delay(15_000L)
+                if (!isInForeground) break
+                if (!preferences.settings.value.keepAliveEnabled &&
+                    _connectionState.value is ConnectionState.Connected &&
+                    !_syncing.value
+                ) {
+                    runCatching { refreshRooms() }
+                }
             }
         }
     }
@@ -464,111 +494,138 @@ class CoolooRepository(
     }
 
     private suspend fun syncAllRoomsInternal(conn: CoolooConnection, key: SessionScopeKey) {
-        _syncing.value = true
-        try {
-            // Check if mirror/detach changed effective identity mid-session
-            val currentId = conn.identity()
-            if (currentId.effectiveId != key.effectiveId) {
-                val settings = preferences.settings.value
-                enterConnectedState(settings.host, settings.port, conn, currentId, conn.whoami())
-                return
-            }
-
-            val remoteRooms = conn.rooms()
-            val remoteReadFiles = runCatching { conn.flistSelf() }.getOrDefault(emptyList())
-                .associateBy { it.path }
-
-            for (r in remoteRooms) {
-                val existing = db.roomDao().getRoom(key.serverFp, key.effectiveId, r.id)
-                val meta = runCatching { conn.metafile(r.id) }.getOrNull()
-                val streamInfo = runCatching { conn.stream(r.id) }.getOrNull()
-                val newGen = streamInfo?.generation
-
-                var offset = existing?.lastOffset ?: 0L
-                var watermark = existing?.readWatermark ?: 0L
-                var rev = existing?.readStateRevision ?: 0L
-
-                if (existing != null && existing.generation != null && newGen != null && existing.generation != newGen) {
-                    // Stream generation rotated: archive/reset local cache and watermark
-                    db.messageDao().deleteForRoom(key.serverFp, key.effectiveId, r.id)
-                    offset = 0L
-                    watermark = 0L
+        var switchedIdentity: Pair<IdentityInfo, String?>? = null
+        syncMutex.withLock {
+            _syncing.value = true
+            try {
+                // Check if mirror/detach changed effective identity mid-session
+                val currentId = conn.identity()
+                if (currentId.effectiveId != key.effectiveId) {
+                    switchedIdentity = currentId to conn.whoami()
+                    return@withLock
                 }
 
-                // Sync shared read-state if generation is known
-                if (newGen != null) {
-                    val path = ReadStateCodec.remotePath(newGen)
-                    val remoteEntry = remoteReadFiles[path]
-                    if (remoteEntry != null && !remoteEntry.deleted) {
-                        val fetched = runCatching { conn.fgetSelf(path) }.getOrNull()
-                        if (fetched != null) {
-                            rev = fetched.first
-                            val decoded = ReadStateCodec.decode(String(fetched.second, Charsets.UTF_8))
-                            if (decoded != null) {
-                                watermark = ReadStateCodec.mergeOffsets(watermark, decoded.readOffset)
+                val remoteRooms = conn.rooms()
+                val remoteReadFiles = runCatching { conn.flistSelf() }.getOrDefault(emptyList())
+                    .associateBy { it.path }
+
+                for (r in remoteRooms) {
+                    val existing = db.roomDao().getRoom(key.serverFp, key.effectiveId, r.id)
+                    val meta = runCatching { conn.metafile(r.id) }.getOrNull()
+                    val streamInfo = runCatching { conn.stream(r.id) }.getOrNull()
+                    val newGen = streamInfo?.generation
+
+                    var offset = existing?.lastOffset ?: 0L
+                    var watermark = existing?.readWatermark ?: 0L
+                    var rev = existing?.readStateRevision ?: 0L
+
+                    if (existing != null && existing.generation != null && newGen != null && existing.generation != newGen) {
+                        // Stream generation rotated: archive/reset local cache and watermark
+                        db.messageDao().deleteForRoom(key.serverFp, key.effectiveId, r.id)
+                        offset = 0L
+                        watermark = 0L
+                        rev = 0L
+                    }
+
+                    // Sync shared read-state if generation is known
+                    var remoteOffset: Long? = null
+                    var baseRev = rev
+                    if (newGen != null) {
+                        val path = ReadStateCodec.remotePath(newGen)
+                        val remoteEntry = remoteReadFiles[path]
+                        if (remoteEntry != null && !remoteEntry.deleted) {
+                            val fetched = runCatching { conn.fgetSelf(path) }.getOrNull()
+                            if (fetched != null) {
+                                baseRev = fetched.first
+                                rev = fetched.first
+                                val decoded = ReadStateCodec.decode(String(fetched.second, Charsets.UTF_8))
+                                if (decoded != null) {
+                                    remoteOffset = decoded.readOffset
+                                    watermark = ReadStateCodec.mergeOffsets(watermark, decoded.readOffset)
+                                }
                             }
+                        } else if (remoteEntry != null && remoteEntry.deleted) {
+                            baseRev = remoteEntry.revision
+                            rev = remoteEntry.revision
+                        } else {
+                            baseRev = 0L
+                        }
+                    }
+
+                    val newMsgs = runCatching { conn.read(r.id, offset) }.getOrDefault(emptyList())
+                    if (newMsgs.isNotEmpty()) {
+                        val entities = newMsgs.map { it.toEntity(key, r.id) }
+                        db.messageDao().insertAll(entities)
+                        offset = maxOf(offset, newMsgs.maxOf { it.endOffset })
+                        // First-time baseline for existing history if never initialized
+                        if (existing == null && watermark == 0L) {
+                            watermark = offset
+                        }
+                        cacheSenderNicks(conn, newMsgs.map { it.from })
+                    }
+
+                    if (newGen != null && watermark > 0L && (remoteOffset == null || watermark > remoteOffset)) {
+                        val pushed = readStateMutex.withLock {
+                            runCatching { pushReadStateLocked(conn, newGen, watermark, baseRev) }.getOrNull()
+                        }
+                        if (pushed != null) {
+                            watermark = maxOf(watermark, pushed.first)
+                            rev = pushed.second
+                        }
+                    }
+
+                    val unread = db.messageDao().countUnread(key.serverFp, key.effectiveId, r.id, watermark)
+                    val allMsgs = db.messageDao().getMessages(key.serverFp, key.effectiveId, r.id)
+                    val lastMsg = allMsgs.lastOrNull()
+                    val isPrivate = (meta?.access ?: 0) > 0 && isRoomPrivate(conn, r.id)
+
+                    val roomEntity = RoomEntity(
+                        serverFp = key.serverFp,
+                        effectiveId = key.effectiveId,
+                        roomId = r.id,
+                        nickname = meta?.nickname?.ifEmpty { r.nickname } ?: r.nickname,
+                        type = meta?.type ?: if (r.id == key.effectiveId) "user" else "room",
+                        owner = meta?.owner,
+                        isPrivate = isPrivate,
+                        generation = newGen ?: existing?.generation,
+                        lastOffset = offset,
+                        readWatermark = watermark,
+                        readStateRevision = rev,
+                        sentScanOffset = existing?.sentScanOffset ?: 0L,
+                        unreadCount = if (r.id == activeRoomId) 0 else unread,
+                        muted = existing?.muted ?: false,
+                        lastMessageTs = lastMsg?.ts ?: existing?.lastMessageTs ?: 0L,
+                        lastMessagePreview = lastMsg?.content?.lineSequence()?.firstOrNull()?.take(80)
+                            ?: existing?.lastMessagePreview.orEmpty(),
+                        lastSyncedAt = System.currentTimeMillis()
+                    )
+                    db.roomDao().upsert(roomEntity)
+
+                    if (r.id != activeRoomId && newMsgs.isNotEmpty() && !roomEntity.muted) {
+                        val newestExternal = newMsgs.lastOrNull { it.from != key.effectiveId }
+                        if (newestExternal != null && newestExternal.endOffset > watermark) {
+                            _incomingAlerts.tryEmit(
+                                IncomingAlert(
+                                    roomId = r.id,
+                                    roomName = roomEntity.nickname,
+                                    senderShort = displayNameFor(newestExternal.from),
+                                    preview = newestExternal.content.take(100)
+                                )
+                            )
                         }
                     }
                 }
 
-                val newMsgs = runCatching { conn.read(r.id, offset) }.getOrDefault(emptyList())
-                if (newMsgs.isNotEmpty()) {
-                    val entities = newMsgs.map { it.toEntity(key, r.id) }
-                    db.messageDao().insertAll(entities)
-                    offset = maxOf(offset, newMsgs.maxOf { it.endOffset })
-                    // First-time baseline for existing history if never initialized
-                    if (existing == null && watermark == 0L) {
-                        watermark = offset
-                    }
-                    cacheSenderNicks(conn, newMsgs.map { it.from })
-                }
-
-                val unread = db.messageDao().countUnread(key.serverFp, key.effectiveId, r.id, watermark)
-                val allMsgs = db.messageDao().getMessages(key.serverFp, key.effectiveId, r.id)
-                val lastMsg = allMsgs.lastOrNull()
-                val isPrivate = (meta?.access ?: 0) > 0 && isRoomPrivate(conn, r.id)
-
-                val roomEntity = RoomEntity(
-                    serverFp = key.serverFp,
-                    effectiveId = key.effectiveId,
-                    roomId = r.id,
-                    nickname = meta?.nickname?.ifEmpty { r.nickname } ?: r.nickname,
-                    type = meta?.type ?: if (r.id == key.effectiveId) "user" else "room",
-                    owner = meta?.owner,
-                    isPrivate = isPrivate,
-                    generation = newGen ?: existing?.generation,
-                    lastOffset = offset,
-                    readWatermark = watermark,
-                    readStateRevision = rev,
-                    sentScanOffset = existing?.sentScanOffset ?: 0L,
-                    unreadCount = if (r.id == activeRoomId) 0 else unread,
-                    muted = existing?.muted ?: false,
-                    lastMessageTs = lastMsg?.ts ?: existing?.lastMessageTs ?: 0L,
-                    lastMessagePreview = lastMsg?.content?.lineSequence()?.firstOrNull()?.take(80)
-                        ?: existing?.lastMessagePreview.orEmpty(),
-                    lastSyncedAt = System.currentTimeMillis()
-                )
-                db.roomDao().upsert(roomEntity)
-
-                if (r.id != activeRoomId && newMsgs.isNotEmpty() && !roomEntity.muted) {
-                    val newestExternal = newMsgs.lastOrNull { it.from != key.effectiveId }
-                    if (newestExternal != null && newestExternal.endOffset > watermark) {
-                        _incomingAlerts.tryEmit(
-                            IncomingAlert(
-                                roomId = r.id,
-                                roomName = roomEntity.nickname,
-                                senderShort = displayNameFor(newestExternal.from),
-                                preview = newestExternal.content.take(100)
-                            )
-                        )
-                    }
-                }
+                // SENT recovery for discovered inbox peers
+                syncInboxSentHistory(conn, key)
+            } finally {
+                _syncing.value = false
             }
-
-            // SENT recovery for discovered inbox peers
-            syncInboxSentHistory(conn, key)
-        } finally {
-            _syncing.value = false
+        }
+        val switched = switchedIdentity
+        if (switched != null) {
+            val settings = preferences.settings.value
+            enterConnectedState(settings.host, settings.port, conn, switched.first, switched.second)
         }
     }
 
@@ -729,6 +786,32 @@ class CoolooRepository(
         }
     }
 
+    private suspend fun pushReadStateLocked(
+        conn: CoolooConnection,
+        generation: String,
+        watermark: Long,
+        baseRev: Long
+    ): Pair<Long, Long>? {
+        val path = ReadStateCodec.remotePath(generation)
+        val body = ReadStateCodec.encode(watermark, generation).toByteArray(Charsets.UTF_8)
+        return try {
+            val entry = conn.fputSelf(path, baseRev, body)
+            watermark to entry.revision
+        } catch (e: CoolooProtocolException) {
+            if (e.code != "conflict") return null
+            val fetched = conn.fgetSelf(path) ?: return null
+            val remoteRec = ReadStateCodec.decode(String(fetched.second, Charsets.UTF_8))
+            val merged = ReadStateCodec.mergeOffsets(watermark, remoteRec?.readOffset)
+            if (remoteRec == null || merged > remoteRec.readOffset) {
+                val mergedBody = ReadStateCodec.encode(merged, generation).toByteArray(Charsets.UTF_8)
+                val entry = conn.fputSelf(path, fetched.first, mergedBody)
+                merged to entry.revision
+            } else {
+                merged to fetched.first
+            }
+        }
+    }
+
     private fun pushReadStateAsync(
         generation: String?,
         watermark: Long,
@@ -739,26 +822,23 @@ class CoolooRepository(
         if (generation == null) return
         val conn = ctrlConn ?: return
         scope.launch {
-            runCatching {
-                val path = ReadStateCodec.remotePath(generation)
-                val body = ReadStateCodec.encode(watermark, generation).toByteArray(Charsets.UTF_8)
-                val entry = try {
-                    conn.fputSelf(path, baseRev, body)
-                } catch (e: CoolooProtocolException) {
-                    if (e.code == "conflict") {
-                        val fetched = conn.fgetSelf(path)
-                        if (fetched != null) {
-                            val remoteRec = ReadStateCodec.decode(String(fetched.second, Charsets.UTF_8))
-                            val merged = ReadStateCodec.mergeOffsets(watermark, remoteRec?.readOffset)
-                            val mergedBody = ReadStateCodec.encode(merged, generation).toByteArray(Charsets.UTF_8)
-                            conn.fputSelf(path, fetched.first, mergedBody)
-                        } else null
-                    } else null
-                }
-                if (entry != null) {
-                    db.roomDao().updateReadState(
-                        key.serverFp, key.effectiveId, roomId, watermark, 0, entry.revision
-                    )
+            readStateMutex.withLock {
+                runCatching {
+                    val currentRoom = db.roomDao().getRoom(key.serverFp, key.effectiveId, roomId)
+                    val targetWatermark = maxOf(watermark, currentRoom?.readWatermark ?: 0L)
+                    val effectiveBaseRev = currentRoom?.readStateRevision ?: baseRev
+                    val result = pushReadStateLocked(conn, generation, targetWatermark, effectiveBaseRev)
+                    if (result != null) {
+                        val (finalWatermark, finalRev) = result
+                        val unread = if (roomId == activeRoomId) {
+                            0
+                        } else {
+                            db.messageDao().countUnread(key.serverFp, key.effectiveId, roomId, finalWatermark)
+                        }
+                        db.roomDao().updateReadState(
+                            key.serverFp, key.effectiveId, roomId, finalWatermark, unread, finalRev
+                        )
+                    }
                 }
             }
         }
@@ -850,14 +930,18 @@ class CoolooRepository(
             val room = db.roomDao().getRoom(key.serverFp, key.effectiveId, roomId)
             if (room != null && roomId == sendTarget) {
                 val newOff = maxOf(room.lastOffset, ack.endOffset)
+                val newWatermark = maxOf(room.readWatermark, newOff)
                 db.roomDao().upsert(
                     room.copy(
                         lastOffset = newOff,
-                        readWatermark = maxOf(room.readWatermark, newOff),
+                        readWatermark = newWatermark,
                         lastMessageTs = maxOf(room.lastMessageTs, ack.originalTs),
                         lastMessagePreview = payload.lineSequence().firstOrNull()?.take(80).orEmpty()
                     )
                 )
+                if (newWatermark > room.readWatermark) {
+                    pushReadStateAsync(room.generation, newWatermark, room.readStateRevision, key, roomId)
+                }
             }
             Result.success(Unit)
         } catch (t: Throwable) {
